@@ -16,7 +16,7 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
@@ -42,15 +42,38 @@ jobs:
           fi
 
           release_id=$(gh release view state --json databaseId --jq .databaseId)
-          asset_name=$(gh api --paginate --slurp \
-            "/repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets?per_page=100" | \
-            jq -r 'add | [.[] | select(.name == "state.json" or (.name | startswith("state-")))] | sort_by(.created_at, .id) | last | .name // empty')
+          all_assets=$(gh api --paginate --slurp \
+            "/repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets?per_page=100")
 
-          if [ -n "$asset_name" ]; then
-            gh release download state --pattern "$asset_name" --dir ./.state
-            mv "./.state/$asset_name" ./state.json
-          elif [ ! -f ./state.json ]; then
-            echo "::warning::No runtime state snapshot exists; rebuilding from empty state"
+          # Assets stuck mid-upload from a run that got killed (e.g. hit the job
+          # timeout) never reach "uploaded" state but still show up in listings.
+          # Purge them so one can never be picked as the "latest" snapshot again.
+          stuck_asset_ids=$(echo "$all_assets" | jq -r \
+            'add | [.[] | select(.name == "state.json" or (.name | startswith("state-"))) | select(.state != "uploaded")] | .[].id')
+          for asset_id in $stuck_asset_ids; do
+            echo "::warning::Removing incomplete runtime state asset $asset_id"
+            gh api --method DELETE "/repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}" >/dev/null || true
+          done
+
+          asset_names=$(echo "$all_assets" | jq -r \
+            'add | [.[] | select(.state == "uploaded") | select(.name == "state.json" or (.name | startswith("state-")))] | sort_by(.created_at, .id) | reverse | .[].name')
+
+          restored=false
+          if [ -n "$asset_names" ]; then
+            while IFS= read -r asset_name; do
+              [ -z "$asset_name" ] && continue
+              echo "restoring runtime state snapshot: $asset_name"
+              if gh release download state --pattern "$asset_name" --dir ./.state --clobber; then
+                mv "./.state/$asset_name" ./state.json
+                restored=true
+                break
+              fi
+              echo "::warning::Failed to download $asset_name; trying an older snapshot"
+            done <<< "$asset_names"
+          fi
+
+          if [ "$restored" = false ] && [ ! -f ./state.json ]; then
+            echo "::warning::No usable runtime state snapshot found; rebuilding from empty state"
           fi
 
       - run: npm install -g wrangler@4
@@ -73,23 +96,34 @@ jobs:
           publish_state() {
             snapshot="state-${GITHUB_RUN_ID}-${iteration}.json"
             cp ./state.json "./.state/$snapshot"
-            gh release upload state "./.state/$snapshot"
+
+            if ! timeout 120 gh release upload state "./.state/$snapshot"; then
+              echo "::warning::state snapshot upload timed out or failed for $snapshot"
+              rm -f "./.state/$snapshot"
+              return 0
+            fi
 
             release_id=$(gh release view state --json databaseId --jq .databaseId)
-            if ! stale_asset_ids=$(gh api --paginate --slurp \
-              "/repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets?per_page=100" | \
-              jq -r 'add | [.[] | select(.name == "state.json" or (.name | startswith("state-")))] | sort_by(.created_at, .id) | reverse | .[2:][] | .id'); then
+            if ! all_assets=$(gh api --paginate --slurp \
+              "/repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets?per_page=100"); then
               echo "state snapshot cleanup listing failed"
               return 0
             fi
 
-            while IFS= read -r asset_id; do
+            # Assets stuck mid-upload never become "uploaded" but would otherwise
+            # sort as the newest snapshot and survive cleanup forever as a "keeper".
+            stuck_asset_ids=$(echo "$all_assets" | jq -r \
+              'add | [.[] | select(.name == "state.json" or (.name | startswith("state-"))) | select(.state != "uploaded")] | .[].id')
+            stale_asset_ids=$(echo "$all_assets" | jq -r \
+              'add | [.[] | select(.state == "uploaded") | select(.name == "state.json" or (.name | startswith("state-")))] | sort_by(.created_at, .id) | reverse | .[2:][] | .id')
+
+            for asset_id in $stuck_asset_ids $stale_asset_ids; do
               if [ -n "$asset_id" ] && ! gh api \
                 --method DELETE \
                 "/repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}" >/dev/null; then
                 echo "state snapshot cleanup failed for asset $asset_id"
               fi
-            done <<< "$stale_asset_ids"
+            done
           }
 
           queue_successor() {
@@ -137,17 +171,19 @@ jobs:
             queue_successor
 
             set +e
-            ./bin/hn-scored-x86_64-unknown-linux-gnu --state ./state.json --output ./dist
+            timeout 180 ./bin/hn-scored-x86_64-unknown-linux-gnu --state ./state.json --output ./dist
             code=$?
             set -e
 
             if [ "$code" -eq 0 ]; then
               publish_state
-              if ! wrangler deploy; then
+              if ! timeout 120 wrangler deploy; then
                 echo "deploy failed"
               fi
             elif [ "$code" -eq 1 ]; then
               echo "fatal cycle error"
+            elif [ "$code" -eq 124 ]; then
+              echo "binary timed out after 180s"
             elif [ "$code" -ne 2 ]; then
               echo "unexpected exit code: $code"
             fi
