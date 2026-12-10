@@ -20,6 +20,32 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # GitHub disables scheduled workflows after 60 days without a commit.
+      # This job runs continuously, so keep the repository active well before
+      # that deadline (30 days) or the cron trigger (and this chain) dies for good.
+      - name: Keep scheduled workflows enabled
+        run: |
+          set -euo pipefail
+
+          last_commit_epoch=$(git log -1 --format=%ct)
+          now_epoch=$(date +%s)
+          age_days=$(( (now_epoch - last_commit_epoch) / 86400 ))
+
+          if [ "$age_days" -lt 30 ]; then
+            echo "repository is active (last commit ${age_days} day(s) ago)"
+            exit 0
+          fi
+
+          echo "no commit for ${age_days} days; refreshing keepalive timestamp"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > .github/keepalive
+          git add .github/keepalive
+          git commit -m "chore: keep scheduled workflows alive"
+          if ! git push origin "HEAD:${GITHUB_REF_NAME}"; then
+            echo "::warning::keepalive push failed; scheduled workflows will be disabled after 60 days without a commit"
+          fi
+
       - env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -132,15 +158,15 @@ jobs:
               return 0
             fi
 
-            if gh api \
+            if dispatch_error=$(gh api \
               --method POST \
               -H "Accept: application/vnd.github+json" \
               "/repos/${GITHUB_REPOSITORY}/actions/workflows/update.yml/dispatches" \
-              -f ref="${GITHUB_REF_NAME}" >/dev/null; then
+              -f ref="${GITHUB_REF_NAME}" 2>&1); then
               successor_queued=true
               echo "queued successor run"
             else
-              echo "dispatch retry failed"
+              echo "::warning::dispatch retry failed: $dispatch_error"
             fi
           }
 

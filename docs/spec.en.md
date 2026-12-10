@@ -998,6 +998,15 @@ releases.
 
 Integration tests with mocked HTTP run in the build workflow.
 
+### 17.6 Scheduled Workflow Keepalive
+
+GitHub automatically disables scheduled workflows after 60 days without a
+repository commit. The update workflow's successor chaining depends on that
+schedule staying enabled, and a disabled workflow cannot even be dispatched,
+so the chain cannot recover on its own. When the newest commit is 30 days
+old, the update workflow writes a timestamp to `.github/keepalive` and pushes
+it, keeping both the cron trigger and the dispatch chain alive.
+
 ---
 
 ## 18. Remaining Exact Behaviors

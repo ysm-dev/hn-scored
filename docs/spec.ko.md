@@ -988,6 +988,15 @@ permissions:
 
 모의 HTTP를 사용하는 통합 테스트는 빌드 워크플로우에서 실행한다.
 
+### 17.6 스케줄 워크플로우 keepalive
+
+GitHub은 저장소에 60일간 커밋이 없으면 스케줄 워크플로우를 자동으로
+비활성화한다. update workflow의 successor 체인은 스케줄이 살아 있어야
+동작하고, 비활성화된 워크플로우는 dispatch조차 불가능하므로 스스로 복구할
+수 없다. update workflow는 최신 커밋이 30일보다 오래되면
+`.github/keepalive`에 타임스탬프를 써서 push함으로써 cron 트리거와
+dispatch 체인을 계속 살려 둔다.
+
 ---
 
 ## 18. 나머지 정확한 동작
